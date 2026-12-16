@@ -224,14 +224,28 @@ local function isPromiseLike(value: any): boolean
 		and type(value.await) == "function"
 end
 
-local function toPromise(value: any): PromiseLike
-	if value == nil then
-		return Promise.resolve()
-	end
-	if isPromiseLike(value) then
-		return value
-	end
-	return Promise.resolve(value)
+local function runLifecycleAsync(fn: (self: any) -> any, module: any): PromiseLike
+	return Promise.new(function(resolve, reject)
+		task.spawn(function()
+			local ok, result = pcall(fn, module)
+			if not ok then
+				reject(result)
+				return
+			end
+
+			if result == nil then
+				resolve()
+				return
+			end
+
+			if isPromiseLike(result) then
+				result:andThen(resolve, reject)
+				return
+			end
+
+			resolve(result)
+		end)
+	end)
 end
 
 local function feed(moduleScript: ModuleScript): boolean
@@ -663,7 +677,7 @@ function Struktura.Start()
 	for _, module in pairs(set) do
 		local initFn = module.Init
 		if type(initFn) == "function" then
-			table.insert(initPromises, Promise.try(initFn, module):andThen(toPromise))
+			table.insert(initPromises, runLifecycleAsync(initFn, module))
 		end
 	end
 
@@ -687,7 +701,7 @@ function Struktura.Start()
 			for _, module in pairs(set) do
 				local startFn = module.Start
 				if type(startFn) == "function" then
-					table.insert(startPromises, Promise.try(startFn, module):andThen(toPromise))
+					table.insert(startPromises, runLifecycleAsync(startFn, module))
 				end
 			end
 

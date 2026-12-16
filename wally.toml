@@ -1,13 +1,13 @@
 [package]
 name = "darkestdev/struktura"
 description = "Luau strict-typed Framework (ft. Blink, VoidSentry, LemonSignal)"
-version = "1.0.7"
+version = "1.0.9"
 registry = "https://github.com/UpliftGames/wally-index"
 realm = "shared"
 exclude = ["Def.blink", "rokit.toml", "selene.toml"]
 
 [dependencies]
 Promise = "evaera/promise@^4"
-VoidSentry = "elentium/voidsentry@0.0.7"
+VoidSentry = "darkestdev/voidsentry@0.1.0"
 LemonSignal = "data-oriented-house/lemonsignal@1.11.0"
 Trove = "sleitnick/trove@^1"
