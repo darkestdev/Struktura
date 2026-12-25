@@ -5,9 +5,9 @@
 	@class Struktura
 	Struktura is a lightweight **Services / Controllers** framework for Roblox, with a small networking surface.
 
-	## How networking works (VoidSentry + Blink)
-	- **Blink** generates the low-level networking modules used by `Struktura.Net` (binary packets over buffers).
-	- **VoidSentry.Dynamic** serializes/deserializes Lua values into a `buffer` that becomes the packet `Payload`.
+	## How networking works (VoidSentry)
+	- **VoidSentry.Dynamic** packs Lua values into a `buffer`.
+	- **VoidSentry.Wire** sends all messages of a frame together.
 	- Struktura builds a friendly API on top: services expose a `Client` surface (methods + signals), and controllers consume it.
 
 	## Server: Services, client surface, and signals
@@ -15,7 +15,8 @@
 
 	If a service defines a `Client` table:
 	- **Functions** inside `Client` become server RPC handlers callable from the client via [Struktura.GetService].
-	- Fields set to [Struktura.CreateSignal] become server → client signals (exposed on the client proxy as `:Connect(...)`).
+	- Fields set to [Struktura.CreateSignal] become signals that work both ways, see there.
+	- Fields set to [Struktura.CreateUnreliableSignal] do too, for what may get lost.
 
 	For an example of a Service, you can use this:
 
@@ -84,10 +85,11 @@ local RunService = game:GetService("RunService")
 local Players = game:GetService("Players")
 
 export type PlayerName = string
-export type Target = Player | PlayerName | { PlayerName } | "All" | { Except: PlayerName } | nil
+export type Target = Player | PlayerName | { Player | PlayerName } | "All" | { Except: Player | PlayerName } | nil
 
 export type ClientMeta = {
 	Signals: { string },
+	Unreliable: { string },
 	Methods: { string },
 }
 
@@ -97,17 +99,20 @@ export type Connection = {
 
 export type ClientSignal<Args...> = {
 	Connect: (self: ClientSignal<Args...>, callback: (Args...) -> ()) -> Connection,
+	Fire: (self: ClientSignal<Args...>, ...any) -> (),
 }
 
 export type ServerSignal<Args...> = {
 	Fire: (self: ServerSignal<Args...>, target: Target, Args...) -> (),
 	FireAll: (self: ServerSignal<Args...>, Args...) -> (),
-	FireList: (self: ServerSignal<Args...>, list: { PlayerName }, Args...) -> (),
-	FireExcept: (self: ServerSignal<Args...>, except: PlayerName, Args...) -> (),
+	FireList: (self: ServerSignal<Args...>, list: { Player | PlayerName }, Args...) -> (),
+	FireExcept: (self: ServerSignal<Args...>, except: Player | PlayerName, Args...) -> (),
+	Connect: (self: ServerSignal<Args...>, callback: (player: Player, ...any) -> ()) -> Connection,
 }
 
 export type Settings = {
 	ServicePromises: boolean?,
+	RequestTimeout: number?,
 }
 
 type PromiseLike = {
@@ -184,6 +189,7 @@ local starting = false
 local netStarted = false
 
 local signalFlag = newproxy(false)
+local unreliableFlag = newproxy(false)
 
 local controllers: { [string]: FrameworkModule } = {}
 local controllerCache: { [string]: any } = {}
@@ -207,6 +213,11 @@ local initSettings: Settings = {
 	ServicePromises = true,
 }
 
+local startWaiters: { () -> () } = {}
+local metaRequest: PromiseLike? = nil
+
+local META = "__struktura" -- where the server tells what its services have for the client
+
 local playerCharConn: { [string]: RBXScriptConnection } = {}
 
 local function ensureNetStarted()
@@ -214,7 +225,14 @@ local function ensureNetStarted()
 		return
 	end
 	netStarted = true
-	Struktura.Net:_Start()
+	Net:_Start()
+end
+
+-- Waits until the services of the server are there.
+local function awaitServer()
+	while not script:GetAttribute("ServerReady") do
+		script:GetAttributeChangedSignal("ServerReady"):Wait()
+	end
 end
 
 local function isPromiseLike(value: any): boolean
@@ -307,57 +325,88 @@ local function bindLifecycle(name: string, signal: EventSignal?)
 	end
 end
 
-local function createServerSignal(netName: string, eventName: string): ServerSignal<...any>
+local function createServerSignal(netName: string, eventName: string, unreliable: boolean): ServerSignal<...any>
 	local obj: any = {}
+	local send = if unreliable then Net.Hurry else Net.Fire
 
 	function obj:Fire(target: Target, ...)
-		Struktura.Net:Fire(target, netName, eventName, ...)
+		send(Net, target, netName, eventName, ...)
 	end
 
 	function obj:FireAll(...)
-		Struktura.Net:Fire("All", netName, eventName, ...)
+		send(Net, "All", netName, eventName, ...)
 	end
 
-	function obj:FireList(list: { PlayerName }, ...)
-		Struktura.Net:Fire(list, netName, eventName, ...)
+	function obj:FireList(list: { Player | PlayerName }, ...)
+		send(Net, list, netName, eventName, ...)
 	end
 
-	function obj:FireExcept(except: PlayerName, ...)
-		Struktura.Net:Fire({ Except = except }, netName, eventName, ...)
+	function obj:FireExcept(except: Player | PlayerName, ...)
+		send(Net, { Except = except }, netName, eventName, ...)
+	end
+
+	function obj:Connect(callback: (player: Player, ...any) -> ())
+		return Net:On(netName, eventName, callback)
 	end
 
 	return obj
 end
 
 local function setupClientSurface()
+	local metas: { [string]: ClientMeta } = {}
+
 	for serviceKey, service in pairs(modules) do
 		local clientTable = rawget(service, "Client")
 		if typeof(clientTable) ~= "table" then
 			continue
 		end
 
-		local signals: { string } = {}
-		local methods: { string } = {}
+		local meta: ClientMeta = { Signals = {}, Unreliable = {}, Methods = {} }
+		metas[serviceKey] = meta
 
 		for name, value in pairs(clientTable) do
-			if value == signalFlag then
-				table.insert(signals, name)
-				clientTable[name] = createServerSignal(serviceKey, name)
+			if value == signalFlag or value == unreliableFlag then
+				table.insert(if value == signalFlag then meta.Signals else meta.Unreliable, name)
+				clientTable[name] = createServerSignal(serviceKey, name, value == unreliableFlag)
 			elseif typeof(value) == "function" then
-				table.insert(methods, name)
+				table.insert(meta.Methods, name)
 				Net:Handle(serviceKey, name, function(player: Player, ...)
 					return value(clientTable, player, ...)
 				end)
 			end
 		end
-
-		Net:Handle(serviceKey, "__struktura_meta", function(_player: Player)
-			return {
-				Signals = signals,
-				Methods = methods,
-			}
-		end)
 	end
+
+	Net:Handle(META, "meta", function(_player: Player)
+		return metas
+	end)
+	Net:_Ready()
+end
+
+-- What all services have for the client. It is asked for once, however many ask for a service meanwhile.
+local function fetchMetas(): (boolean, any)
+	local request = metaRequest or Net:Request(META, "meta")
+	metaRequest = request
+	local ok, metas = request:await()
+	if not ok and metaRequest == request then
+		metaRequest = nil
+	end
+	return ok, metas
+end
+
+local function createClientSignal(netName: string, eventName: string, unreliable: boolean): ClientSignal<...any>
+	local obj: any = {}
+	local send = if unreliable then Net.Hurry else Net.Fire
+
+	function obj:Connect(callback: (...any) -> ())
+		return Net:On(netName, eventName, callback)
+	end
+
+	function obj:Fire(...)
+		send(Net, nil, netName, eventName, ...)
+	end
+
+	return obj
 end
 
 --[=[
@@ -367,6 +416,8 @@ end
 	Currently supported:
 	- `ServicePromises` (default `true`): when `true`, client service method calls return a Promise-like object.
 	  When `false`, client service method calls synchronously `:await()` and return the result (this yields).
+	- `RequestTimeout` (default `60`): seconds until a call from the client that gets no answer fails. Make it longer than
+	  the slowest method of your services takes, or `math.huge` to wait forever.
 ]=]
 function Struktura.Configure(options: Settings?)
 	if not options then
@@ -375,6 +426,10 @@ function Struktura.Configure(options: Settings?)
 
 	if options.ServicePromises ~= nil then
 		initSettings.ServicePromises = options.ServicePromises
+	end
+
+	if options.RequestTimeout ~= nil then
+		Net.RequestTimeout = options.RequestTimeout
 	end
 end
 
@@ -410,15 +465,32 @@ end
 	- `:Fire(target, ...)`
 	- `:FireAll(...)`
 	- `:FireList(list, ...)`
-	- `:FireExcept(exceptName, ...)`
+	- `:FireExcept(except, ...)`
+	- `:Connect(callback)`, which hears what players send, with the player first: `callback(player, ...)`
 
-	On the **client**, the same field appears as a signal with `:Connect(callback)` on the proxy returned by [Struktura.GetService].
+	Players can be given as Players or by their names.
+
+	On the **client**, the same field appears as a signal with `:Connect(callback)` and `:Fire(...)` on the proxy returned by [Struktura.GetService].
 ]=]
 function Struktura.CreateSignal()
 	if isServer then
 		return signalFlag
 	end
 	warn("[Struktura] CreateSignal can only be called on Server.")
+	return nil
+end
+
+--[=[
+	@within Struktura
+	@server
+	The same as [Struktura.CreateSignal], but what is sent may get lost or arrive after something newer. It is meant for what
+	is replaced many times a second, such as where a player aims. A message over 900 bytes is sent reliably.
+]=]
+function Struktura.CreateUnreliableSignal()
+	if isServer then
+		return unreliableFlag
+	end
+	warn("[Struktura] CreateUnreliableSignal can only be called on Server.")
 	return nil
 end
 
@@ -433,10 +505,7 @@ function Struktura.OnStart()
 	end
 
 	return Promise.new(function(resolve)
-		repeat
-			task.wait()
-		until started
-		resolve()
+		table.insert(startWaiters, resolve)
 	end)
 end
 
@@ -514,7 +583,7 @@ end
 	- **Client:** returns a cached **proxy** built from server metadata.
 
 	Client proxy behavior:
-	- Signals become objects with `:Connect(callback)`.
+	- Signals become objects with `:Connect(callback)` and `:Fire(...)`.
 	- Any method call `Service:MethodName(...)` performs a request to the server.
 
 	Use [Struktura.Configure] to control whether client method calls return a Promise (`ServicePromises = true`) or yield and return directly (`ServicePromises = false`).
@@ -531,22 +600,23 @@ function Struktura.GetService<T>(name: string): T
 
 	ensureNetStarted()
 
-	local ok, meta = Net:Request(name, "__struktura_meta"):await()
+	awaitServer()
+	local ok, metas = fetchMetas()
 	if not ok then
 		error(`[Struktura] Failed to fetch service meta for "{name}".`)
+	elseif serviceCache[name] ~= nil then
+		return serviceCache[name] :: T -- somebody else has asked for it too
 	end
 
 	local proxy: any = {}
 
-	if type(meta) == "table" and type(meta.Signals) == "table" then
-		for _, signalName in ipairs(meta.Signals) do
-			local signalObj: any = {}
-
-			function signalObj:Connect(callback: (...any) -> ())
-				return Net:On(name, signalName, callback)
-			end
-
-			proxy[signalName] = signalObj
+	local meta: ClientMeta? = metas[name]
+	if meta then
+		for _, signalName in meta.Signals do
+			proxy[signalName] = createClientSignal(name, signalName, false)
+		end
+		for _, signalName in meta.Unreliable do
+			proxy[signalName] = createClientSignal(name, signalName, true)
 		end
 	end
 
@@ -604,11 +674,7 @@ function Struktura.Start()
 			warn("Some things may not function as expected due to StreamingEnabled.")
 		end
 
-		if not script:GetAttribute("ServerReady") then
-			while not script:GetAttribute("ServerReady") do
-				task.wait()
-			end
-		end
+		awaitServer()
 	end
 
 	ensureNetStarted()
@@ -617,39 +683,26 @@ function Struktura.Start()
 		bindLifecycle(name, signal)
 	end
 
-	cleaner:Connect(Players.PlayerAdded, function(player)
+	local function join(player: Player)
 		playerAddedSignal:Fire(player)
 
-		local key = player.Name
-		local existing = playerCharConn[key]
+		local existing = playerCharConn[player.Name]
 		if existing then
 			existing:Disconnect()
-			playerCharConn[key] = nil
 		end
 
-		playerCharConn[key] = player.CharacterAdded:Connect(function(character)
+		playerCharConn[player.Name] = player.CharacterAdded:Connect(function(character)
 			characterAddedSignal:Fire(player, character)
 		end)
 
 		if player.Character then
-			task.spawn(function()
-				characterAddedSignal:Fire(player, player.Character)
-			end)
+			characterAddedSignal:Fire(player, player.Character)
 		end
-	end)
+	end
 
-	for _, player in ipairs(Players:GetPlayers()) do
-		task.spawn(function()
-			playerAddedSignal:Fire(player)
-
-			playerCharConn[player.Name] = player.CharacterAdded:Connect(function(character)
-				characterAddedSignal:Fire(player, character)
-			end)
-
-			if player.Character then
-				characterAddedSignal:Fire(player, player.Character)
-			end
-		end)
+	cleaner:Connect(Players.PlayerAdded, join)
+	for _, player in Players:GetPlayers() do
+		task.spawn(join, player)
 	end
 
 	cleaner:Connect(Players.PlayerRemoving, function(player)
@@ -690,6 +743,11 @@ function Struktura.Start()
 
 		started = true
 		starting = false
+		local waiters = startWaiters
+		startWaiters = {}
+		for _, resolve in waiters do
+			task.spawn(resolve)
+		end
 
 		if isServer then
 			script:SetAttribute("ServerReady", true)
